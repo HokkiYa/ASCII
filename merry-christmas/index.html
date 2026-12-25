@@ -1,0 +1,619 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Christmas 3D ASCII</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100%;
+      height: 100%;
+      background: #000000;
+      overflow: hidden;
+      cursor: pointer;
+    }
+    canvas#stage {
+      position: fixed;
+      inset: 0;
+      width: 100vw;
+      height: 100vh;
+      display: block;
+      background: #000000;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="stage"></canvas>
+
+  <script>
+    // Built with the exact tight-grid 3D surface + Z-buffer + RAMP shading technique from Nzsqh.py
+    // Pure crisp ASCII on black (NO bloom/glow blur, ZERO UI clutter)
+    // Click / Space = pause/resume, R = replay, 1 = gift, 2 = tree finale
+    const canvas = document.getElementById("stage");
+    const ctx = canvas.getContext("2d");
+
+    // Exact Nzsqh.py luminance ramp
+    const RAMP = " .'`^\",:;Il!i><~+_-?][}{1)(|\\/tfjrxnuvczXYUJCLQ0OZmwqpdbkhao*#MW&8%B@$";
+
+    let W = 1280, H = 720, DPR = 1;
+    let COLS = 200, ROWS = 96;
+    let cellW = 5, cellH = 9;
+
+    let zBuf = new Float32Array(0);
+    let chBuf = [];
+    let crBuf = new Uint8Array(0);
+    let cgBuf = new Uint8Array(0);
+    let cbBuf = new Uint8Array(0);
+
+    function clamp(v, lo, hi) { return v < lo ? lo : (v > hi ? hi : v); }
+    function smoothstep(e0, e1, x) {
+      const t = clamp((x - e0) / (e1 - e0), 0, 1);
+      return t * t * (3 - 2 * t);
+    }
+    function easeOutBack(x) {
+      const c1 = 1.70158, c3 = c1 + 1;
+      return 1 + c3 * Math.pow(x - 1, 3) + c1 * Math.pow(x - 1, 2);
+    }
+    function hash(n) {
+      const x = Math.sin(n * 127.1 + 311.7) * 43758.5453123;
+      return x - Math.floor(x);
+    }
+    function norm3(x, y, z) {
+      const l = Math.hypot(x, y, z) || 1;
+      return [x / l, y / l, z / l];
+    }
+
+    function resize() {
+      DPR = Math.min(window.devicePixelRatio || 1, 1.5);
+      W = Math.max(320, window.innerWidth);
+      H = Math.max(240, window.innerHeight);
+
+      canvas.width = Math.floor(W * DPR);
+      canvas.height = Math.floor(H * DPR);
+      ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+
+      // Exact Nzsqh.py tight monospace cell ratio (CW=5, CH=9 -> ~0.56)
+      cellH = clamp(Math.round(H / 96), 7, 10);
+      cellW = cellH * 0.56;
+      COLS = Math.floor(W / cellW);
+      ROWS = Math.floor(H / cellH);
+
+      const total = COLS * ROWS;
+      zBuf = new Float32Array(total);
+      chBuf = new Array(total);
+      crBuf = new Uint8Array(total);
+      cgBuf = new Uint8Array(total);
+      cbBuf = new Uint8Array(total);
+    }
+    window.addEventListener("resize", resize);
+    resize();
+
+    // Studio light vectors matching Nzsqh.py (key top-left-front + cool fill right-back)
+    const L1 = norm3(-0.42, 0.72, -0.56);
+    const L2 = norm3(0.75, 0.22, 0.62);
+
+    let camDist = 4.2, fovScale = 1, offsetY = 0;
+    let cosY = 1, sinY = 0, cosP = 1, sinP = 0;
+
+    function setCamera(yaw, pitch, oy, dist) {
+      cosY = Math.cos(yaw);
+      sinY = Math.sin(yaw);
+      cosP = Math.cos(pitch);
+      sinP = Math.sin(pitch);
+      offsetY = oy;
+      camDist = dist;
+      fovScale = Math.min(W, H) * 0.98;
+    }
+
+    function clearBuffers() {
+      zBuf.fill(1e9);
+      chBuf.fill("");
+    }
+
+    // Core Nzsqh.py-style 3D rasterizer
+    function plot3D(px, py, pz, nx, ny, nz, rCol, gCol, bCol, rimWeight = 0.45, specStr = 0.35, forceChar = "") {
+      const x1 = px * cosY + pz * sinY;
+      const z1 = -px * sinY + pz * cosY;
+      const y1 = py;
+
+      const y2 = y1 * cosP - z1 * sinP;
+      const z2 = y1 * sinP + z1 * cosP;
+      const x2 = x1;
+
+      const zCam = camDist + z2;
+      if (zCam < 0.75) return;
+
+      const invZ = fovScale / zCam;
+      const sx = W * 0.5 + x2 * invZ;
+      const sy = H * 0.50 + offsetY * H - y2 * invZ;
+
+      const c = Math.floor(sx / cellW);
+      const r = Math.floor(sy / cellH);
+      if (c < 0 || c >= COLS || r < 0 || r >= ROWS) return;
+
+      const idx = r * COLS + c;
+      if (zCam >= zBuf[idx]) return;
+
+      const nx1 = nx * cosY + nz * sinY;
+      const nz1 = -nx * sinY + nz * cosY;
+      const ny1 = ny;
+
+      let ny2 = ny1 * cosP - nz1 * sinP;
+      let nz2 = ny1 * sinP + nz1 * cosP;
+      let nx2 = nx1;
+      const nl = Math.hypot(nx2, ny2, nz2) || 1;
+      nx2 /= nl; ny2 /= nl; nz2 /= nl;
+
+      const ndl1 = Math.max(0, nx2 * L1[0] + ny2 * L1[1] + nz2 * L1[2]);
+      const ndl2 = Math.max(0, nx2 * L2[0] + ny2 * L2[1] + nz2 * L2[2]);
+      const ndv = Math.max(0, -nz2);
+
+      // Blinn-Phong highlight
+      const hx = L1[0], hy = L1[1], hz = L1[2] - 1;
+      const hl = Math.hypot(hx, hy, hz) || 1;
+      const ndh = Math.max(0, (nx2 * hx + ny2 * hy + nz2 * hz) / hl);
+      const spec = Math.pow(ndh, 28) * specStr;
+
+      // Exact Nzsqh.py style rim falloff
+      const rim = Math.pow(1 - ndv, 3.0) * rimWeight;
+
+      const lum = clamp(0.10 + 0.88 * Math.pow(ndl1, 1.15) + 0.20 * ndl2 + spec * 0.95 + rim * 0.65, 0.08, 1.25);
+      const lvl = clamp(Math.floor(Math.pow(clamp(lum, 0, 1), 0.70) * (RAMP.length - 1)), 5, RAMP.length - 1);
+
+      const hi = clamp(lum - 0.78, 0, 1);
+      const rr = clamp((rCol * lum + 255 * spec + 110 * hi) * 1.12, 0, 255);
+      const gg = clamp((gCol * lum + 245 * spec + 100 * hi) * 1.12, 0, 255);
+      const bb = clamp((bCol * lum + 235 * spec + 95 * hi) * 1.12, 0, 255);
+
+      zBuf[idx] = zCam;
+      chBuf[idx] = forceChar || RAMP[lvl];
+      crBuf[idx] = Math.round(rr);
+      cgBuf[idx] = Math.round(gg);
+      cbBuf[idx] = Math.round(bb);
+    }
+
+    // =====================================================================
+    //  1. SCULPTED 3D GIFT BOX (dense satin faces, raised gold ribbon & bow)
+    // =====================================================================
+    function drawGift3D(baseY, scale, openAmt) {
+      const hw = 0.82 * scale;
+      const hh = 0.52 * scale;
+      const hd = 0.82 * scale;
+      const cy = baseY + hh;
+      const step = 0.025 * scale;
+      const ribW = 0.14 * scale;
+
+      function face(u, v, px, py, pz, nx, ny, nz, isRib) {
+        let rc = 0.86, gc = 0.12, bc = 0.20;
+        let rim = 0.42, sp = 0.28;
+
+        // Soft AO right under lid edge
+        if (ny === 0 && v > hh * 0.70) {
+          const ao = 1 - ((v - hh * 0.70) / (hh * 0.30)) * 0.48;
+          rc *= ao; gc *= ao; bc *= ao;
+        }
+        if (isRib) {
+          const off = 0.028 * scale;
+          px += nx * off; py += ny * off; pz += nz * off;
+          rc = 1.0; gc = 0.78; bc = 0.22;
+          rim = 0.60; sp = 0.85;
+        }
+        plot3D(px, cy + py, pz, nx, ny, nz, rc * 255, gc * 255, bc * 255, rim, sp);
+      }
+
+      for (let u = -hw; u <= hw; u += step) {
+        for (let v = -hh; v <= hh; v += step) {
+          const rib = Math.abs(u) < ribW;
+          face(u, v, u, v, -hd, 0, 0, -1, rib);
+          face(u, v, u, v, hd, 0, 0, 1, rib);
+          face(u, v, hd, v, u, 1, 0, 0, rib);
+          face(u, v, -hd, v, u, -1, 0, 0, rib);
+        }
+      }
+
+      // Warm golden inner glow plane when opened
+      if (openAmt > 0.03) {
+        for (let x = -hw * 0.90; x <= hw * 0.90; x += step * 1.4) {
+          for (let z = -hd * 0.90; z <= hd * 0.90; z += step * 1.4) {
+            plot3D(x, cy + hh * 0.86, z, 0, 1, 0, 255, 208, 86, 0.2, 0.2);
+          }
+        }
+      }
+
+      // Hinged lid opening cleanly backward & upward
+      const lw = hw * 1.07, ld = hd * 1.07, lh = 0.21 * scale;
+      const hingeAng = openAmt * 1.66;
+      const cH = Math.cos(hingeAng), sH = Math.sin(hingeAng);
+
+      function plotLid(lx, ly, lz, lnx, lny, lnz, r, g, b, rim, sp) {
+        const ry = ly - hh, rz = lz - hd;
+        const wy = cy + hh + ry * cH - rz * sH + openAmt * 0.06 * scale;
+        const wz = hd + ry * sH + rz * cH;
+        const wny = lny * cH - lnz * sH;
+        const wnz = lny * sH + lnz * cH;
+        plot3D(lx, wy, wz, lnx, wny, wnz, r, g, b, rim, sp);
+      }
+
+      for (let x = -lw; x <= lw; x += step) {
+        for (let z = -ld; z <= ld; z += step) {
+          const rib = Math.abs(x) < ribW || Math.abs(z) < ribW;
+          if (rib) plotLid(x, hh + lh + 0.025 * scale, z, 0, 1, 0, 255, 208, 72, 0.65, 0.9);
+          else plotLid(x, hh + lh, z, 0, 1, 0, 224, 34, 58, 0.42, 0.3);
+        }
+      }
+      for (let u = -lw; u <= lw; u += step) {
+        for (let v = 0; v <= lh; v += step) {
+          const rib = Math.abs(u) < ribW;
+          const off = rib ? 0.025 * scale : 0;
+          const r = rib ? 255 : 204, g = rib ? 202 : 28, b = rib ? 66 : 48;
+          plotLid(u, hh + v, -ld - off, 0, 0, -1, r, g, b, rib ? 0.6 : 0.4, rib ? 0.85 : 0.25);
+          plotLid(u, hh + v, ld + off, 0, 0, 1, r, g, b, rib ? 0.6 : 0.4, rib ? 0.85 : 0.25);
+          plotLid(lw + off, hh + v, u, 1, 0, 0, r, g, b, rib ? 0.6 : 0.4, rib ? 0.85 : 0.25);
+          plotLid(-lw - off, hh + v, u, -1, 0, 0, r, g, b, rib ? 0.6 : 0.4, rib ? 0.85 : 0.25);
+        }
+      }
+
+      // 3D Sculpted Bow on top
+      const bowY = hh + lh + 0.03 * scale;
+      for (let k = 0; k < 4; k++) {
+        const ang = (k * Math.PI) / 2 + Math.PI / 4;
+        const ca = Math.cos(ang), sa = Math.sin(ang);
+        for (let u = 0; u <= Math.PI * 2; u += 0.12) {
+          const loopR = (0.34 + 0.12 * Math.sin(u)) * scale;
+          const lx = Math.sin(u * 0.5) * loopR * 1.45;
+          const ly = Math.sin(u) * 0.22 * scale + 0.16 * scale;
+          for (let w = -0.095 * scale; w <= 0.095 * scale; w += 0.03 * scale) {
+            plotLid(ca * lx - sa * w, bowY + ly, sa * lx + ca * w, Math.cos(u) * ca, Math.sin(u) + 0.4, Math.cos(u) * sa, 255, 222, 92, 0.7, 0.95);
+          }
+        }
+      }
+    }
+
+    // =====================================================================
+    //  2. PARAMETRIC REALISTIC 3D CHRISTMAS TREE (Nzsqh.py style!)
+    //     Precomputed branch sprays arranged in natural spiral whorls!
+    // =====================================================================
+    const TREE_PTS = [];
+    const BAUBLES = [];
+    const GARLAND = [];
+
+    (function buildTreeSurface() {
+      // 18 whorls of lush drooping pine branches from base (y=0) to apex (y=3.15)
+      const totalH = 3.15;
+      const whorls = 19;
+      for (let wi = 0; wi < whorls; wi++) {
+        const hFrac = wi / (whorls - 1); // 0 bottom, 1 top
+        const yBase = hFrac * totalH;
+        const maxLen = 1.24 * Math.pow(1 - hFrac * 0.88, 0.95) + 0.06;
+        const branches = Math.max(5, Math.round(13 - hFrac * 7));
+        const rotOff = wi * 0.78;
+
+        for (let bi = 0; bi < branches; bi++) {
+          const angBase = rotOff + (bi / branches) * Math.PI * 2 + (hash(wi * 17 + bi * 5) - 0.5) * 0.22;
+          const bLen = maxLen * (0.86 + 0.24 * hash(wi * 31 + bi * 13));
+          const stepsS = Math.max(10, Math.floor(bLen * 24));
+
+          for (let si = 0; si <= stepsS; si++) {
+            const u = si / stepsS; // 0 trunk -> 1 branch tip
+            const dist = 0.08 + u * bLen;
+            // Realistic evergreen droop curve!
+            const droop = -(0.18 * u * u + 0.06 * Math.sin(u * Math.PI)) * (1 - hFrac * 0.55);
+            const spread = (0.14 + 0.16 * (1 - Math.abs(u - 0.55))) * bLen;
+
+            // Fan of pine needle tufts across each branch
+            const fanN = Math.max(4, Math.floor(spread * 32));
+            for (let fi = -fanN; fi <= fanN; fi++) {
+              const v = fi / Math.max(1, fanN); // -1..1
+              const lateral = v * spread;
+              const ca = Math.cos(angBase), sa = Math.sin(angBase);
+              const px = ca * dist - sa * lateral;
+              const pz = sa * dist + ca * lateral;
+              const py = yBase + droop - Math.abs(v) * 0.045 * (1 - hFrac * 0.4) + (hash(wi * 101 + bi * 23 + si * 7 + fi) - 0.5) * 0.035;
+
+              const nx = ca * 0.65 - sa * v * 0.55;
+              const ny = 0.68 - Math.abs(v) * 0.25;
+              const nz = sa * 0.65 + ca * v * 0.55;
+
+              const isTip = u > 0.80 && Math.abs(v) < 0.72 && hash(wi * 59 + bi * 11 + fi) > 0.42;
+              TREE_PTS.push({
+                px, py, pz, nx, ny, nz, hFrac, ang: angBase, isTip,
+                dark: 0.42 + u * 0.58
+              });
+            }
+          }
+        }
+      }
+
+      // Helical golden garland
+      const gCount = 460;
+      for (let i = 0; i < gCount; i++) {
+        const u = i / (gCount - 1);
+        const hFrac = 0.06 + u * 0.88;
+        const ang = u * 5.2 * Math.PI * 2;
+        const rad = (1.16 * Math.pow(1 - hFrac * 0.86, 0.96) + 0.08);
+        GARLAND.push({
+          px: Math.cos(ang) * rad,
+          py: hFrac * totalH - 0.05 + Math.sin(ang * 4) * 0.03,
+          pz: Math.sin(ang) * rad,
+          hFrac, u, ang
+        });
+      }
+
+      // 30 glossy 3D spherical baubles distributed via golden angle
+      const colors = [
+        [255, 58, 92],
+        [255, 210, 62],
+        [72, 200, 255],
+        [248, 118, 210]
+      ];
+      for (let i = 0; i < 30; i++) {
+        const hFrac = 0.08 + (i / 30) * 0.80;
+        const ang = i * 2.39996;
+        const rad = 1.12 * Math.pow(1 - hFrac * 0.86, 0.96) + 0.12;
+        BAUBLES.push({
+          px: Math.cos(ang) * rad,
+          py: hFrac * totalH - 0.08,
+          pz: Math.sin(ang) * rad,
+          hFrac, ang,
+          col: colors[i % colors.length],
+          phase: i * 1.4
+        });
+      }
+    })();
+
+    function swayAt(hFrac, ang, t, scale) {
+      const bend = Math.pow(hFrac, 1.45);
+      const sx = Math.sin(t * 1.55 - hFrac * 1.9) * 0.09 * scale * bend
+               + Math.sin(t * 2.8 + ang * 2.5 + hFrac * 4) * 0.018 * scale * bend;
+      const sy = Math.cos(t * 2.2 + ang * 2) * 0.012 * scale * bend;
+      return [sx, sy];
+    }
+
+    function drawTree3D(baseY, scale, growAmt, t) {
+      if (growAmt <= 0.02) return;
+      const eg = clamp(easeOutBack(growAmt), 0, 1.05);
+
+      // Tall, solid, unmistakable 3D wooden trunk rising straight out of the gift box!
+      const trunkH = 0.92 * scale * eg;
+      for (let y = 0; y <= trunkH; y += 0.024 * scale) {
+        const taper = 1 - (y / Math.max(0.1, trunkH)) * 0.18;
+        const rT = 0.23 * scale * taper;
+        for (let a = 0; a < Math.PI * 2; a += 0.14) {
+          const bark = 0.80 + 0.24 * Math.sin(a * 9 + y * 6);
+          plot3D(Math.cos(a) * rT, baseY + y, Math.sin(a) * rT, Math.cos(a), 0, Math.sin(a), 158 * bark, 92 * bark, 46 * bark, 0.35, 0.12);
+        }
+      }
+
+      const folBase = baseY + trunkH * 0.78;
+      // Draw lush parametric pine needle branches
+      for (let i = 0; i < TREE_PTS.length; i++) {
+        const p = TREE_PTS[i];
+        if (p.hFrac > growAmt * 1.08) continue;
+        const [swX, swY] = swayAt(p.hFrac, p.ang, t, scale);
+        const px = p.px * scale * Math.min(1, growAmt * 1.15) + swX;
+        const py = folBase + p.py * scale * eg + swY;
+        const pz = p.pz * scale * Math.min(1, growAmt * 1.15);
+
+        if (p.isTip) {
+          plot3D(px, py, pz, p.nx, p.ny, p.nz, 224, 238, 255, 0.45, 0.42);
+        } else {
+          const d = p.dark;
+          plot3D(px, py, pz, p.nx, p.ny, p.nz, 28 * d, 168 * d, 72 * d, 0.38, 0.18);
+        }
+      }
+
+      // Helical golden garland shimmering gently
+      for (let i = 0; i < GARLAND.length; i++) {
+        const g = GARLAND[i];
+        if (g.hFrac > growAmt) continue;
+        const [swX, swY] = swayAt(g.hFrac, g.ang, t, scale);
+        const s = 0.65 + 0.35 * Math.sin(t * 4.8 - g.u * 20);
+        plot3D(
+          g.px * scale + swX, folBase + g.py * scale * eg + swY, g.pz * scale,
+          Math.cos(g.ang), 0.35, Math.sin(g.ang),
+          255, Math.round(196 + s * 52), 72, 0.65, 0.85, s > 0.82 ? "*" : ""
+        );
+      }
+
+      // Glossy 3D spherical baubles with crisp light pulse
+      for (let i = 0; i < BAUBLES.length; i++) {
+        const b = BAUBLES[i];
+        if (b.hFrac > growAmt) continue;
+        const [swX, swY] = swayAt(b.hFrac, b.ang, t, scale);
+        const bx = b.px * scale + swX;
+        const by = folBase + b.py * scale * eg + swY;
+        const bz = b.pz * scale;
+        const rad = 0.088 * scale;
+        const pulse = 0.55 + 0.45 * Math.sin(t * 4.0 + b.phase);
+
+        for (let pi = 0; pi <= 10; pi++) {
+          const phi = (pi / 10) * Math.PI;
+          const sp = Math.sin(phi), cp = Math.cos(phi);
+          for (let ti = 0; ti < 14; ti++) {
+            const th = (ti / 14) * Math.PI * 2;
+            const nx = sp * Math.cos(th), ny = cp, nz = sp * Math.sin(th);
+            plot3D(
+              bx + nx * rad, by + ny * rad, bz + nz * rad,
+              nx, ny, nz,
+              b.col[0] * (0.7 + pulse * 0.45),
+              b.col[1] * (0.7 + pulse * 0.45),
+              b.col[2] * (0.7 + pulse * 0.45),
+              0.7, 1.0
+            );
+          }
+        }
+      }
+
+      // Sharp 3D Golden Star crowning the apex
+      if (growAmt > 0.38) {
+        const [swX, swY] = swayAt(1.0, 0, t, scale);
+        const sy = folBase + 3.15 * scale * eg + 0.22 * scale + swY;
+        const sp = 1 + 0.07 * Math.sin(t * 4.5);
+        for (let p = 0; p < 5; p++) {
+          const ang = (p / 5) * Math.PI * 2 + Math.PI / 2;
+          for (let f = 0; f <= 1; f += 0.06) {
+            const len = 0.38 * scale * sp * f;
+            const px = Math.cos(ang) * len + swX;
+            const py = sy + Math.sin(ang) * len;
+            const th = (1 - f) * 0.08 * scale;
+            plot3D(px, py, -th, Math.cos(ang) * 0.4, Math.sin(ang) * 0.4, -0.9, 255, 228, 92, 0.85, 1.0, f < 0.22 ? "@" : "*");
+            plot3D(px, py, th, Math.cos(ang) * 0.4, Math.sin(ang) * 0.4, 0.9, 255, 228, 92, 0.85, 1.0, f < 0.22 ? "@" : "*");
+          }
+        }
+      }
+    }
+
+    // =====================================================================
+    //  3. CRISP 3D RAINING MONEY (fluttering banknotes + gold coins + "$")
+    // =====================================================================
+    const MONEY = Array.from({ length: 44 }, (_, i) => ({
+      kind: i % 3 === 0 ? "bill" : (i % 3 === 1 ? "coin" : "dollar"),
+      x: (hash(i * 3.7) - 0.5) * 4.8,
+      y: hash(i * 7.1) * 4.8 - 2.0,
+      z: (hash(i * 11.3) - 0.5) * 2.8 + (hash(i * 2.1) > 0.5 ? 0.85 : -0.85),
+      vy: 0.36 + hash(i * 5.9) * 0.38,
+      spin: 1.5 + hash(i * 13.7) * 2.4,
+      phase: hash(i * 17.3) * Math.PI * 2,
+      scale: 0.82 + hash(i * 19.1) * 0.50
+    }));
+
+    function drawMoney3D(intensity, t) {
+      if (intensity <= 0.01) return;
+      for (const m of MONEY) {
+        const my = 2.6 - (((2.6 - m.y) + t * m.vy) % 5.0);
+        const mx0 = m.x + Math.sin(t * 1.4 + m.phase) * 0.26;
+        const fx = Math.abs(mx0) < 0.92 ? mx0 + Math.sign(mx0 || 1) * (0.92 - Math.abs(mx0)) * 0.85 : mx0;
+        const mz = m.z + Math.cos(t * 1.1 + m.phase) * 0.16;
+
+        const cR = Math.cos(t * m.spin + m.phase), sR = Math.sin(t * m.spin + m.phase);
+        const cX = Math.cos(Math.sin(t * m.spin * 0.6 + m.phase) * 0.65);
+        const sX = Math.sin(Math.sin(t * m.spin * 0.6 + m.phase) * 0.65);
+
+        if (m.kind === "bill") {
+          const bw = 0.24 * m.scale * intensity;
+          const bh = 0.115 * m.scale * intensity;
+          for (let u = -1; u <= 1; u += 0.24) {
+            for (let v = -1; v <= 1; v += 0.42) {
+              const lx = u * bw, ly = v * bh;
+              const lz = Math.sin(u * 2.4 + t * 4.5 + m.phase) * 0.042 * m.scale;
+              const x1 = lx * cR + lz * sR, z1 = -lx * sR + lz * cR;
+              const y2 = ly * cX - z1 * sX, z2 = ly * sX + z1 * cX;
+              const isMid = Math.abs(u) < 0.22 && Math.abs(v) < 0.45;
+              plot3D(fx + x1, my + y2, mz + z2, sR, sX * 0.5, -cR * cX, isMid ? 210 : 78, isMid ? 255 : 212, isMid ? 185 : 112, 0.35, 0.45, isMid ? "$" : "");
+            }
+          }
+        } else if (m.kind === "coin") {
+          const rad = 0.11 * m.scale * intensity;
+          for (let a = 0; a < Math.PI * 2; a += 0.55) {
+            const lx = Math.cos(a) * rad, ly = Math.sin(a) * rad;
+            plot3D(fx + lx * cR, my + ly, mz - lx * sR, sR, 0.2, -cR, 255, 212, 68, 0.65, 1.0, "");
+          }
+          plot3D(fx, my, mz, sR, 0.2, -cR, 255, 232, 118, 0.6, 1.0, "$");
+        } else {
+          plot3D(fx, my, mz, 0, 0, -1, 130, 240, 138, 0.5, 0.6, "$");
+        }
+      }
+    }
+
+    const TOTAL = 18.0;
+    let elapsed = 0, lastTime = performance.now(), paused = false;
+
+    function renderScene(t) {
+      clearBuffers();
+
+      // 1. Gift box spins smoothly at center (0 -> 2.8s), stops SQUARE (yaw = 0)!
+      const spinPhase = clamp(t / 2.8, 0, 1);
+      const spinEase = 1 - Math.pow(1 - spinPhase, 3);
+      const giftYaw = (1 - spinEase) * (-Math.PI * 2);
+
+      // 2. Opens right at center so viewer sees inside (2.8 -> 4.4s)
+      const giftOpen = smoothstep(2.8, 4.4, t);
+
+      // 3. Tall realistic tree grows straight up from the box (4.0 -> 7.6s)
+      const treeGrow = smoothstep(4.0, 7.6, t);
+      const moneyAmt = smoothstep(4.2, 6.2, t);
+      const textAlpha = smoothstep(7.4, 9.0, t);
+
+      // 4. Camera pans UP, zooms out, and gift box settles neatly at the base!
+      const camRise = smoothstep(4.0, 7.8, t);
+      const camPitch = -0.34 + camRise * 0.18;
+      const camOffsetY = -0.02 + camRise * 0.02;
+      const camDistance = 3.70 + camRise * 2.55;
+      const boxBaseY = -0.78 * (1 - camRise) + (-2.08) * camRise;
+
+      setCamera(giftYaw, camPitch, camOffsetY, camDistance);
+      drawGift3D(boxBaseY, 0.92, giftOpen);
+
+      setCamera(0.0, camPitch, camOffsetY, camDistance);
+      drawTree3D(boxBaseY + 0.78, 1.0, treeGrow, t);
+      drawMoney3D(moneyAmt, t);
+
+      // Crisp sharp ASCII draw pass (NO glow/bloom blur!)
+      ctx.fillStyle = "#000000";
+      ctx.fillRect(0, 0, W, H);
+
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.font = `700 ${cellH * 1.12}px "Cascadia Code", "JetBrains Mono", Consolas, monospace`;
+
+      for (let r = 0; r < ROWS; r++) {
+        const py = (r + 0.5) * cellH;
+        const rowOff = r * COLS;
+        for (let c = 0; c < COLS; c++) {
+          const idx = rowOff + c;
+          const ch = chBuf[idx];
+          if (!ch) continue;
+          ctx.fillStyle = `rgb(${crBuf[idx]},${cgBuf[idx]},${cbBuf[idx]})`;
+          ctx.fillText(ch, (c + 0.5) * cellW, py);
+        }
+      }
+
+      // Clean normal everyday sans-serif font (no italic serif, no glow!)
+      if (textAlpha > 0.01) {
+        ctx.save();
+        ctx.globalAlpha = textAlpha;
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        const bigSize = Math.max(24, Math.min(44, Math.round(Math.min(W, H) * 0.058)));
+        ctx.font = `600 ${bigSize}px "Segoe UI", "Inter", system-ui, -apple-system, Arial, sans-serif`;
+        ctx.fillStyle = "#ff6b85";
+        ctx.fillText("Merry Christmas", W * 0.5, H * 0.875);
+
+        const subSize = Math.max(13, Math.min(20, Math.round(Math.min(W, H) * 0.025)));
+        ctx.font = `400 ${subSize}px "Segoe UI", "Inter", system-ui, -apple-system, Arial, sans-serif`;
+        ctx.fillStyle = "#e2e8f0";
+        ctx.fillText("Chúc mừng Giáng Sinh · from HokkiYa", W * 0.5, H * 0.930);
+        ctx.restore();
+      }
+    }
+
+    let accum = 0;
+    function tick(now) {
+      const dt = Math.min(0.05, (now - lastTime) / 1000);
+      lastTime = now;
+      if (!paused) {
+        elapsed += dt;
+        if (elapsed >= TOTAL) elapsed = 0;
+      }
+      accum += dt;
+      if (accum >= 1 / 32) {
+        accum = 0;
+        renderScene(elapsed);
+      }
+      requestAnimationFrame(tick);
+    }
+
+    canvas.addEventListener("click", () => { paused = !paused; });
+    window.addEventListener("keydown", (e) => {
+      if (e.code === "Space") { e.preventDefault(); paused = !paused; }
+      else if (e.key === "r" || e.key === "R") { elapsed = 0; paused = false; }
+      else if (e.key === "1") { elapsed = 0.0; }
+      else if (e.key === "2") { elapsed = 9.0; }
+    });
+
+    renderScene(0);
+    requestAnimationFrame(tick);
+  </script>
+</body>
+</html>
